@@ -13,6 +13,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    CONF_FE_CAPABILITY_PROBING,
+    DEFAULT_FE_CAPABILITY_PROBING,
     DEVICE_TYPE_CONTROLS,
     DEVICE_TYPE_FITNESS_EQUIPMENT,
     DEVICE_TYPE_POWER,
@@ -213,7 +215,10 @@ async def async_setup_entry(
             hass.async_create_task(request_user_configuration())
 
     def add_device_controls(device: AntDevice) -> None:
-        probe_fe_capabilities(device)
+        if entry.options.get(
+            CONF_FE_CAPABILITY_PROBING, DEFAULT_FE_CAPABILITY_PROBING
+        ):
+            probe_fe_capabilities(device)
         specs: list[tuple[str, type[ButtonEntity], tuple]] = []
         if supports_control(device, CONTROL_GENERIC):
             for command in GENERIC_CONTROL_COMMANDS:

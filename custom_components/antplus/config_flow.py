@@ -10,7 +10,12 @@ from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.service_info.usb import UsbServiceInfo
 
-from .const import DEFAULT_INACTIVITY_TIMEOUT, DOMAIN
+from .const import (
+    CONF_FE_CAPABILITY_PROBING,
+    DEFAULT_FE_CAPABILITY_PROBING,
+    DEFAULT_INACTIVITY_TIMEOUT,
+    DOMAIN,
+)
 
 UNIQUE_ID = "antplus_hub"
 
@@ -29,7 +34,7 @@ class AntPlusConfigFlow(
 
     @staticmethod
     def async_get_options_flow(config_entry):
-        return AntPlusOptionsFlow(config_entry)
+        return AntPlusOptionsFlow()
 
     async def async_step_user(
         self,
@@ -121,7 +126,14 @@ class AntPlusOptionsFlow(config_entries.OptionsFlow):
                     ): vol.All(
                         vol.Coerce(int),
                         vol.Range(min=5, max=300),
-                    )
+                    ),
+                    vol.Required(
+                        CONF_FE_CAPABILITY_PROBING,
+                        default=self.config_entry.options.get(
+                            CONF_FE_CAPABILITY_PROBING,
+                            DEFAULT_FE_CAPABILITY_PROBING,
+                        ),
+                    ): bool,
                 }
             ),
         )
