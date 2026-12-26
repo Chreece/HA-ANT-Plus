@@ -29,7 +29,7 @@ class AntPlusConfigFlow(
 
     @staticmethod
     def async_get_options_flow(config_entry):
-        return AntPlusOptionsFlow(config_entry)
+        return AntPlusOptionsFlow()
 
     async def async_step_user(
         self,
