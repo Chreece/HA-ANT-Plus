@@ -25,9 +25,10 @@
     "step": {
       "init": {
         "title": "HA ANT+ options",
-        "description": "Live metrics become unavailable after the configured inactivity timeout. Slow/device diagnostic values remain available while the ANT+ device is still being received.",
+        "description": "Live metrics become unavailable after the configured inactivity timeout. Slow/device diagnostic values remain available while the ANT+ device is still being received.\n\nKnown issue: automatic FE-C capability probing can trigger a channel state error (CHANNEL_IN_WRONG_STATE) and interrupt ANT+ reception. Leave this option disabled unless you need automatic capability discovery.",
         "data": {
-          "inactivity_timeout": "Live metric inactivity timeout (seconds)"
+          "inactivity_timeout": "Live metric inactivity timeout (seconds)",
+          "fe_capability_probing": "Enable automatic FE-C capability probing"
         }
       }
     }
