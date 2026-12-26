@@ -37,6 +37,7 @@ from .models import AntDevice
 # ANT page numbers, and are shared by button/number/select/service surfaces.
 CONTROL_GENERIC = "generic_control"
 CONTROL_FE_REQUEST_CAPABILITIES = "fe_request_capabilities"
+CONTROL_FE_REQUEST_USER_CONFIGURATION = "fe_request_user_configuration"
 CONTROL_FE_BASIC_RESISTANCE = "fe_basic_resistance"
 CONTROL_FE_TARGET_POWER = "fe_target_power"
 CONTROL_FE_SIMULATION = "fe_simulation"
@@ -173,6 +174,8 @@ def capability_snapshot(device: AntDevice) -> CapabilitySnapshot:
             if fe_caps.get("simulation") is True:
                 controls.add(CONTROL_FE_SIMULATION)
                 evidence[CONTROL_FE_SIMULATION] = "FE-C capability page 54"
+                controls.add(CONTROL_FE_REQUEST_USER_CONFIGURATION)
+                evidence[CONTROL_FE_REQUEST_USER_CONFIGURATION] = "simulation advertised on FE-C capability page 54"
 
         fe_pages = _observed_pages(device, DEVICE_TYPE_FITNESS_EQUIPMENT)
         # User Configuration is optional in FE-C. Do not expose its entities
