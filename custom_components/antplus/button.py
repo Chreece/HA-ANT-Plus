@@ -8,11 +8,14 @@ import re
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    CONF_FE_CAPABILITY_PROBING,
+    DEFAULT_FE_CAPABILITY_PROBING,
     DEVICE_TYPE_CONTROLS,
     DEVICE_TYPE_FITNESS_EQUIPMENT,
     DEVICE_TYPE_POWER,
@@ -20,6 +23,7 @@ from .const import (
 )
 from .capabilities import (
     CONTROL_FE_REQUEST_CAPABILITIES,
+    CONTROL_FE_REQUEST_USER_CONFIGURATION,
     CONTROL_FE_SPINDOWN_CALIBRATION,
     CONTROL_FE_ZERO_OFFSET_CALIBRATION,
     CONTROL_GENERIC,
@@ -213,13 +217,18 @@ async def async_setup_entry(
             hass.async_create_task(request_user_configuration())
 
     def add_device_controls(device: AntDevice) -> None:
-        probe_fe_capabilities(device)
+        if entry.options.get(
+            CONF_FE_CAPABILITY_PROBING, DEFAULT_FE_CAPABILITY_PROBING
+        ):
+            probe_fe_capabilities(device)
         specs: list[tuple[str, type[ButtonEntity], tuple]] = []
         if supports_control(device, CONTROL_GENERIC):
             for command in GENERIC_CONTROL_COMMANDS:
                 specs.append((f"controls_{command}", AntGenericControlButton, (command,)))
         if supports_control(device, CONTROL_FE_REQUEST_CAPABILITIES):
             specs.append(("fe_request_capabilities", AntFeRequestCapabilitiesButton, ()))
+        if supports_control(device, CONTROL_FE_REQUEST_USER_CONFIGURATION):
+            specs.append(("fe_request_user_configuration", AntFeRequestUserConfigurationButton, ()))
         zero = supports_control(device, CONTROL_FE_ZERO_OFFSET_CALIBRATION)
         spin = supports_control(device, CONTROL_FE_SPINDOWN_CALIBRATION)
         if zero:
@@ -409,6 +418,34 @@ class AntFeRequestCapabilitiesButton(_AntDeviceControlButton):
             self.ant_device_id,
             self.control_profile,
             request_data_page_payload(0x36),
+        )
+
+
+class AntFeRequestUserConfigurationButton(_AntDeviceControlButton):
+    """Explicitly request optional FE-C page 55 without enabling probing."""
+
+    control_profile = DEVICE_TYPE_FITNESS_EQUIPMENT
+    capability = CONTROL_FE_REQUEST_USER_CONFIGURATION
+
+    def __init__(self, receiver, device) -> None:
+        super().__init__(
+            receiver,
+            device,
+            "fe_request_user_configuration",
+            "Request User Configuration",
+            "mdi:information-outline",
+        )
+
+    async def async_press(self) -> None:
+        if not self.available:
+            raise HomeAssistantError("FE-C user configuration request is unavailable")
+        # Request Data Page (70), not a write to User Configuration (55).
+        # A response is optional; do not retry or modify automatic probe state.
+        await async_send(
+            self.receiver,
+            self.ant_device_id,
+            self.control_profile,
+            request_data_page_payload(0x37),
         )
 
 
