@@ -1,0 +1,57 @@
+name: Publish HA ANT+ 2026.12.27b1
+on:
+  push:
+    branches: [release-publish-2026.12.27b1]
+    paths: ['.github/workflows/publish-2026.12.27b1.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Chreece/HA-ANT-Plus
+      RELEASE_SHA: 8a54c67ae371eca915ae9f652da8a878f7df4102
+      TAG: 2026.12.27b1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8a54c67ae371eca915ae9f652da8a878f7df4102
+          persist-credentials: false
+      - name: Verify the exact candidate and existing validation runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(python -c 'import json; print(json.load(open("custom_components/antplus/manifest.json"))["version"])')" = "$TAG"
+          for run in 52115576563 52115576612 52115576622; do
+            test "$(gh run view "$run" --json headSha --jq .headSha)" = "$RELEASE_SHA"
+            gh run watch "$run" --exit-status --interval 5
+          done
+      - name: Publish the verified beta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/antplus-release-notes.md <<'NOTES'
+          ## HA ANT+ 2026.12.27b1 (beta)
+          
+          - Fix the Home Assistant Configure/OptionsFlow dialog (HTTP 500).
+          - Make automatic FE-C capability probing configurable. Automatic probing remains enabled by default for backward compatibility. Disable it explicitly if OpenANT channel-state errors interrupt ANT+ reception.
+          - Allow manual requests for capability page 54 and optional user configuration page 55 when simulation support has been advertised, without restarting automatic probing. Passive telemetry remains available.
+          - Add regression coverage for opening, saving and reopening configuration, automatic and manual requests, and capability-based controls.
+          
+          This beta provides a configurable workaround, not a fix for the underlying OpenANT channel lifecycle. OpenANT remains pinned to 1.3.4. Manual control requests still use the same transport.
+          
+          A big thank-you to @NLJackBlack for reporting, investigating and implementing these improvements in #25 and #26, including the upstream findings.
+          NOTES
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          test -z "$(git ls-remote --tags https://github.com/Chreece/HA-ANT-Plus.git "refs/tags/$TAG")"
+          gh release create "$TAG" --target "$RELEASE_SHA" --prerelease --latest=false --title "$TAG" --notes-file /tmp/antplus-release-notes.md
+          test "$(gh release view "$TAG" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')" = true
+          test "$(gh api "repos/Chreece/HA-ANT-Plus/git/ref/tags/$TAG" --jq .object.sha)" = "$RELEASE_SHA"
+          echo "Published verified prerelease: https://github.com/Chreece/HA-ANT-Plus/releases/tag/$TAG"
