@@ -16,6 +16,7 @@ from typing import Any
 
 from openant.devices import ANTPLUS_NETWORK_KEY
 from openant.easy.channel import Channel
+from openant.base.message import Message
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -52,6 +53,8 @@ LEGACY_ADAPTER_IDENTIFIER = (DOMAIN, "usb_adapter")
 LOCAL_SCAN_INTERVAL = timedelta(seconds=5)
 LOCAL_RETRY_INITIAL_SECONDS = 5.0
 LOCAL_RETRY_MAX_SECONDS = 300.0
+LOCAL_CHANNEL_EVENT_TIMEOUT = 10.0
+LOCAL_RETRY_STABLE_SECONDS = 30.0
 REMOTE_EXPIRE_INTERVAL = timedelta(seconds=15)
 REMOTE_EXPIRE_SECONDS = 45.0
 LOCAL_MISSING_GRACE_SECONDS = 15.0
@@ -264,6 +267,63 @@ def scan_linux_ant_adapters() -> list[AntUsbAdapter]:
     return adapters
 
 
+def _discard_channel_events(node, channel_id: int, codes: set[int]) -> None:
+    """Discard only stale terminal events for the channel about to be reused.
+
+    OpenANT 1.3.4's wait_for_event matches the code but not the channel, so
+    isolate the pinned dependency's event queue handling here.
+    """
+    with node._event_cond:
+        for event in tuple(node._events):
+            if event[0] == channel_id and event[1] in codes:
+                node._events.remove(event)
+
+
+def _wait_channel_event(node, channel_id: int, codes: set[int], active) -> int:
+    """Wait for a new terminal event from this channel, not another channel."""
+    deadline = time.monotonic() + LOCAL_CHANNEL_EVENT_TIMEOUT
+    with node._event_cond:
+        while active():
+            for event in tuple(node._events):
+                if event[0] == channel_id and event[1] in codes:
+                    node._events.remove(event)
+                    return event[1]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"ANT+ channel {channel_id} event timed out")
+            node._event_cond.wait(min(remaining, 0.25))
+    raise RuntimeError("ANT+ capture stopped during channel transition")
+
+
+def _close_confirmed(node, channel, active) -> None:
+    """CLOSE_CHANNEL response acknowledges the request, not the radio closure."""
+    codes = {Message.Code.EVENT_CHANNEL_CLOSED}
+    _discard_channel_events(node, channel.id, codes)
+    if channel.close() is False:
+        raise RuntimeError(f"ANT+ channel {channel.id} close not acknowledged")
+    _wait_channel_event(node, channel.id, codes, active)
+
+
+def _send_once(node, channel, payload: bytes, active) -> None:
+    """One transmission; uncertain results never replay a control command."""
+    codes = {
+        Message.Code.EVENT_TRANSFER_TX_COMPLETED,
+        Message.Code.EVENT_TRANSFER_TX_FAILED,
+        Message.Code.EVENT_RX_FAIL_GO_TO_SEARCH,
+        Message.Code.EVENT_RX_SEARCH_TIMEOUT,
+        Message.Code.EVENT_CHANNEL_CLOSED,
+    }
+    _discard_channel_events(node, channel.id, codes)
+    if not active():
+        raise RuntimeError("ANT+ capture stopped before transmission")
+    # Channel.send_acknowledged_data recursively retries TransferFailedException
+    # and its event matcher is unscoped. Use the same base API exactly once.
+    node.ant.send_acknowledged_data(channel.id, list(payload))
+    code = _wait_channel_event(node, channel.id, codes, active)
+    if code != Message.Code.EVENT_TRANSFER_TX_COMPLETED:
+        raise RuntimeError(f"ANT+ control transfer failed (channel event {code})")
+
+
 class LocalAdapterScanner:
     """One OpenANT scan node bound to one physical local USB adapter."""
 
@@ -281,6 +341,15 @@ class LocalAdapterScanner:
         self._lock = threading.RLock()
         self._enabled = False
         self._scan_channel = None
+        self._control_channel = None
+        self._phase = "stopped"
+        self._last_scan_packet_at: float | None = None
+        self._last_profile_packet_at: dict[int, float] = {}
+        self._scan_packets = 0
+        self._control_attempts = 0
+        self._control_acks = 0
+        self._last_scan_resumed_at: float | None = None
+        self._last_transition_error: str | None = None
         self._control_lock = threading.RLock()
         self._generation = 0
         self._failures = 0
@@ -308,13 +377,51 @@ class LocalAdapterScanner:
         reason = "USB cleanup failed; reconnect adapter before retrying"
         return f"{self._first_error}; {reason}" if self._first_error else reason
 
+    def _dead_radio_worker(self) -> str | None:
+        """Detect positive evidence of a dead worker, not normal RF silence."""
+        node = self._node
+        if node is None or self._phase != "scanning":
+            return None
+        for name, owner in (("OpenANT node", node), ("OpenANT USB", getattr(node, "ant", None))):
+            worker = getattr(owner, "_worker_thread", None)
+            if isinstance(worker, threading.Thread) and not worker.is_alive():
+                return f"{name} worker exited while capture was active"
+        return None
+
     def start(self) -> None:
         with self._lock:
+            # A Node.start thread can remain alive after a radio worker exits.
+            # The manager's existing refresh tick can retire that proven dead
+            # generation without guessing whether an idle sensor should transmit.
+            if self.alive and self._enabled:
+                dead = self._dead_radio_worker()
+                if dead is not None:
+                    self._enabled = False
+                    self._phase = "recovering"
+                    self._last_transition_error = dead
+                    self._report_failure(RuntimeError(dead))
+                    threading.Thread(
+                        target=self._close_node, args=(self._node,),
+                        name=f"antplus-recover-{self.adapter.serial or self.adapter.pid}",
+                        daemon=True,
+                    ).start()
+                elif (self._phase == "scanning" and self._last_scan_resumed_at is not None
+                      and time.monotonic() - self._last_scan_resumed_at >= LOCAL_RETRY_STABLE_SECONDS):
+                    # An idle but stable scan is normal. Reset the retry series
+                    # only after traffic or a sustained live worker, not merely
+                    # an OPEN_RX_SCAN_MODE ACK followed by another crash.
+                    self._failures = 0
+                return
             # Do not revive a worker that is still shutting down or retry
             # while its previous USB resources may still be owned.
             if self.alive or self._cleanup_failed or time.monotonic() < self._retry_at:
                 return
             self._enabled = True
+            self._phase = "initializing"
+            self._last_scan_packet_at = None
+            self._last_profile_packet_at.clear()
+            self._last_scan_resumed_at = None
+            self._scan_packets = 0
             self._generation += 1
             self._thread = threading.Thread(
                 target=self._run,
@@ -359,6 +466,9 @@ class LocalAdapterScanner:
                 if self._node is not node:
                     return
                 self._scan_channel = None
+                self._control_channel = None
+                if self._phase != "recovering":
+                    self._phase = "stopped"
             try:
                 node.stop()
             except Exception:
@@ -379,9 +489,10 @@ class LocalAdapterScanner:
         self._retry_at = time.monotonic() + delay
         if self._first_error is None:
             self._first_error = str(error) or type(error).__name__
-            _LOGGER.exception(
-                "Capture failed on local ANT USB adapter %s; retry in %.0fs",
-                self.adapter.stable_key, delay,
+            _LOGGER.error(
+                "Capture failed on local ANT USB adapter %s: %s; retry in %.0fs",
+                self.adapter.stable_key, self._first_error, delay,
+                exc_info=(type(error), error, error.__traceback__) if error.__traceback__ else None,
             )
         else:
             _LOGGER.warning(
@@ -393,6 +504,14 @@ class LocalAdapterScanner:
     def _on_data(self, data: Any) -> None:
         if not self._enabled or len(data) < 13:
             return
+        profile = int(data[11])
+        with self._lock:
+            if self._phase == "scanning":
+                now = time.monotonic()
+                self._scan_packets += 1
+                self._last_scan_packet_at = now
+                self._last_profile_packet_at[profile] = now
+                self._failures = 0
         self.receiver.process_packet(
             device_id=int(data[9]) | (int(data[10]) << 8),
             device_type=int(data[11]),
@@ -400,6 +519,31 @@ class LocalAdapterScanner:
             payload=bytes(int(value) & 0xFF for value in data[:8]),
             source=f"local:{self.adapter.stable_key}",
         )
+
+    def diagnostic_snapshot(self) -> dict[str, Any]:
+        """On-demand packet ages, without raw payloads or sensor identities."""
+        with self._lock:
+            now = time.monotonic()
+
+            def age(stamp):
+                return None if stamp is None else round(max(0.0, now - stamp), 1)
+
+            return {
+                "generation": self._generation,
+                "phase": self._phase,
+                "capture_running": self.running,
+                "retry_failures": self._failures,
+                "retry_in_s": round(max(0.0, self._retry_at - now), 1),
+                "scan_packets": self._scan_packets,
+                "last_scan_packet_age_s": age(self._last_scan_packet_at),
+                "last_hr_packet_age_s": age(self._last_profile_packet_at.get(120)),
+                "last_trainer_packet_age_s": age(self._last_profile_packet_at.get(17)),
+                "last_power_packet_age_s": age(self._last_profile_packet_at.get(11)),
+                "scan_resumed_age_s": age(self._last_scan_resumed_at),
+                "control_attempts": self._control_attempts,
+                "control_acks": self._control_acks,
+                "last_transition_error": self._last_transition_error,
+            }
 
     def send_acknowledged(
         self,
@@ -410,36 +554,87 @@ class LocalAdapterScanner:
         payload: bytes,
         period: int,
     ) -> None:
-        """Temporarily leave continuous scan mode and send one paired ACK."""
+        """Switch channels only after confirmed closure; never reuse an uncertain node."""
+        if len(payload) != 8:
+            raise ValueError("ANT+ control payload must be exactly 8 bytes")
         with self._control_lock:
             node = self._node
             scan = self._scan_channel
             if not self.running or node is None or scan is None:
                 raise RuntimeError(f"ANT USB adapter {self.adapter.stable_key} is not capturing")
-            control = None
+
+            def active():
+                return self._enabled and self._node is node
+
+            def check_active():
+                if not active():
+                    raise RuntimeError("ANT+ capture stopped during channel transition")
+
+            stage = "close scan"
+            acknowledged = False
+            with self._lock:
+                self._phase = "control"
+                self._control_attempts += 1
             try:
-                # Continuous RX scan occupies the radio. Keep the node alive,
-                # briefly close scan mode, transmit, then immediately resume.
-                scan.close()
-                control = node.new_channel(
-                    Channel.Type.BIDIRECTIONAL_RECEIVE,
-                    ANTPLUS_NETWORK_NUMBER,
-                    0x01,
-                )
+                _close_confirmed(node, scan, active)
+                check_active()
+                stage = "assign control channel"
+                control = self._control_channel
+                if control is None:
+                    control = node.new_channel(
+                        Channel.Type.BIDIRECTIONAL_RECEIVE, ANTPLUS_NETWORK_NUMBER, 0x01
+                    )
+                    self._control_channel = control
+                else:
+                    # Keep the unassigned channel slot until the node stops:
+                    # OpenANT dispatches queued RX by channel index. Removing
+                    # the slot can make delayed packets crash the scan worker.
+                    control._assign(
+                        Channel.Type.BIDIRECTIONAL_RECEIVE, ANTPLUS_NETWORK_NUMBER, 0x01
+                    )
                 control.set_id(device_id, device_type, transmission_type)
                 control.set_period(period)
                 control.set_search_timeout(12)
                 control.set_rf_freq(ANTPLUS_RF_FREQUENCY)
+                check_active()
+                stage = "open control channel"
                 control.open()
-                control.send_acknowledged_data(list(payload))
-            finally:
-                if control is not None:
-                    try:
-                        node.remove_channel(control)
-                    except Exception:
-                        _LOGGER.debug("Failed to remove ANT+ control channel", exc_info=True)
-                if self._enabled and self._node is node:
-                    scan.open_rx_scan_mode()
+                stage = "control transmission"
+                _send_once(node, control, payload, active)
+                acknowledged = True
+                with self._lock:
+                    self._control_acks += 1
+                check_active()
+                stage = "close control channel"
+                _close_confirmed(node, control, active)
+                stage = "unassign control channel"
+                control._unassign()
+                check_active()
+                stage = "resume scan"
+                scan.open_rx_scan_mode()
+                with self._lock:
+                    if active():
+                        self._phase = "scanning"
+                        self._last_scan_resumed_at = time.monotonic()
+            except Exception as error:
+                # Any ambiguous channel state or queued transmission is retired
+                # with the whole USB node. Reopening on the same node is unsafe.
+                # The manager will restart capture under its existing backoff;
+                # it must not replay the failed (or already acknowledged) command.
+                detail = f"{stage}: {error}"
+                if acknowledged:
+                    detail = f"Control acknowledged; {detail}"
+                failure = RuntimeError(detail)
+                with self._lock:
+                    was_enabled = active()
+                    self._enabled = False
+                    if was_enabled:
+                        self._phase = "recovering"
+                        self._last_transition_error = detail
+                if was_enabled:
+                    self._report_failure(failure)
+                self._close_node(node)
+                raise failure from error
 
     def _run(self) -> None:
         node = None
@@ -482,7 +677,8 @@ class LocalAdapterScanner:
                 if not self._enabled:
                     return
                 self._scan_channel = channel
-                self._failures = 0
+                self._phase = "scanning"
+                self._last_scan_resumed_at = time.monotonic()
                 self._first_error = None
                 self._retry_at = 0.0
 
@@ -536,6 +732,16 @@ class AntAdapterManager:
 
     def get(self, stable_key: str) -> AdapterPresence | None:
         return self._records.get(stable_key)
+
+    def local_scan_diagnostics(self) -> list[dict[str, Any]]:
+        """Anonymized on-demand snapshots in stable adapter order."""
+        result = []
+        for key, scanner in sorted(self._local_scanners.items()):
+            snapshot = scanner.diagnostic_snapshot()
+            record = self._records.get(key)
+            snapshot["capture_requested"] = bool(record and record.desired_capture)
+            result.append(snapshot)
+        return result
 
     def add_callback(self, callback: AdapterCallback) -> Callable[[], None]:
         self._callbacks.append(callback)

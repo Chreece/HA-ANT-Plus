@@ -94,6 +94,9 @@ def async_register_services(hass: HomeAssistant, receiver) -> None:
         )
 
     async def dump_diagnostics(_call: ServiceCall) -> None:
+        receiver.diagnostics.set_gauge(
+            "local_scan_status", receiver.adapter_manager.local_scan_diagnostics()
+        )
         log_diagnostics(receiver.diagnostics)
 
     async def reset_diagnostics(_call: ServiceCall) -> None:
