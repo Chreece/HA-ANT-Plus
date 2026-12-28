@@ -31,6 +31,7 @@ from .const import (
     REMOTE_CONTROL_PROTOCOL,
     REMOTE_CONTROL_TIMEOUT,
 )
+from .subentries import owned_device, exclusively_owned
 from .usb_selected import USBResourceCleanupError, create_selected_node
 
 _LOGGER = logging.getLogger(__name__)
@@ -590,16 +591,21 @@ class AntAdapterManager:
         entity_registry = er.async_get(self.hass)
 
         identifier = adapter.ha_identifier
-        physical = device_registry.async_get_device_by_identifier(
+        physical = owned_device(
+            device_registry,
             identifier,
             self.entry.entry_id,
         )
-        legacy = device_registry.async_get_device_by_identifier(
+        legacy = owned_device(
+            device_registry,
             LEGACY_ADAPTER_IDENTIFIER,
             self.entry.entry_id,
         )
 
-        if physical is None and legacy is not None:
+        if (
+            physical is None and legacy is not None
+            and exclusively_owned(legacy, self.entry.entry_id)
+        ):
             device_registry.async_update_device(
                 legacy.id,
                 new_identifiers={identifier},
@@ -608,7 +614,8 @@ class AntAdapterManager:
                 model=adapter.product or f"ANT USB {adapter.vid}:{adapter.pid}",
                 serial_number=adapter.serial,
             )
-            physical = device_registry.async_get_device_by_identifier(
+            physical = owned_device(
+                device_registry,
                 identifier,
                 self.entry.entry_id,
             )
@@ -631,11 +638,15 @@ class AntAdapterManager:
                 serial_number=adapter.serial,
             )
 
-        legacy = device_registry.async_get_device_by_identifier(
+        legacy = owned_device(
+            device_registry,
             LEGACY_ADAPTER_IDENTIFIER,
             self.entry.entry_id,
         )
-        if legacy is not None and physical is not None and legacy.id != physical.id:
+        if (
+            legacy is not None and physical is not None and legacy.id != physical.id
+            and exclusively_owned(legacy, self.entry.entry_id)
+        ):
             for entity in list(entity_registry.entities.values()):
                 if entity.device_id == legacy.id:
                     entity_registry.async_update_entity(

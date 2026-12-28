@@ -26,7 +26,7 @@ from .models import AntDevice
 from .receiver import AntPlusReceiver
 
 MAX_ENTITIES_PER_ANT_DEVICE = 96
-from .subentries import ensure_sensor_subentry
+from .subentries import ensure_sensor_subentry, owned_device
 
 
 async def async_setup_entry(
@@ -163,8 +163,8 @@ async def async_setup_entry(
 
     def device_changed(device: AntDevice) -> None:
         def handle() -> None:
-            ha_device = device_registry.async_get_device(
-                identifiers={(DOMAIN, str(device.device_id))}
+            ha_device = owned_device(
+                device_registry, (DOMAIN, str(device.device_id)), entry.entry_id
             )
             if ha_device is None:
                 return

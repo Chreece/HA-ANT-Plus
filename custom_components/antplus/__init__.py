@@ -15,7 +15,7 @@ from .receiver import AntPlusReceiver
 from .remote import async_register_remote_listener
 from .events import async_register_event_dispatcher
 from .services import async_register_services, async_unregister_services
-from .subentries import migrate_devices_to_subentries
+from .subentries import exclusively_owned, migrate_devices_to_subentries, owned_device
 
 
 async def async_setup_entry(
@@ -139,24 +139,30 @@ async def async_cleanup_legacy_entities(
         ):
             entity_registry.async_remove(entity.entity_id)
 
-    hub = device_registry.async_get_device_by_identifier(
+    hub = owned_device(
+        device_registry,
         (DOMAIN, "hub"),
         entry.entry_id,
     )
-    if hub is not None:
+    if hub is not None and exclusively_owned(hub, entry.entry_id):
         device_registry.async_remove_device(hub.id)
 
-    obsolete_sensors_parent = device_registry.async_get_device_by_identifier(
+    obsolete_sensors_parent = owned_device(
+        device_registry,
         (DOMAIN, "sensors"),
         entry.entry_id,
     )
-    if obsolete_sensors_parent is not None:
+    if (
+        obsolete_sensors_parent is not None
+        and exclusively_owned(obsolete_sensors_parent, entry.entry_id)
+    ):
         device_registry.async_remove_device(obsolete_sensors_parent.id)
 
 
-    integration_device = device_registry.async_get_device_by_identifier(
+    integration_device = owned_device(
+        device_registry,
         (DOMAIN, "integration"),
         entry.entry_id,
     )
-    if integration_device is not None:
+    if integration_device is not None and exclusively_owned(integration_device, entry.entry_id):
         device_registry.async_remove_device(integration_device.id)

@@ -38,8 +38,8 @@ def test_distinct_sensor_device_identity_is_preserved():
 
 def test_existing_devices_are_migrated_to_subentries():
     source = Path("custom_components/antplus/subentries.py").read_text()
-    assert "new_config_subentry_id=sensors_sid" in source
-    assert "new_config_subentry_id=sid" in source
+    assert "move_to_subentry(registry, device, entry.entry_id, sensors_sid)" in source
+    assert "move_to_subentry(registry, device, entry.entry_id, sid)" in source
     assert 'return f"antplus_adapter:{stable_key}"' in source
 
 

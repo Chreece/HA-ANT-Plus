@@ -30,7 +30,7 @@ from .capabilities import (
     CONTROL_POWER_CALIBRATION,
     supports_control,
 )
-from .subentries import ensure_sensor_subentry
+from .subentries import ensure_sensor_subentry, exclusively_owned
 from .receiver import AntPlusReceiver
 from .control import (
     GENERIC_CONTROL_COMMANDS,
@@ -78,8 +78,8 @@ async def async_cleanup_stale_raw_devices(
     confirmed_ids = set(receiver.devices)
     removed: list[int] = []
 
-    for device in list(device_registry.devices.values()):
-        if entry.entry_id not in device.config_entries:
+    for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+        if not exclusively_owned(device, entry.entry_id):
             continue
 
         ant_id = _numeric_ant_identifier(device)

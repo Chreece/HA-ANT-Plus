@@ -366,7 +366,7 @@ def _dataclass_to_metrics(page_name: str, data: Any) -> list[AntMetric]:
         else:
             friendly = _friendly_name(key)
 
-        unit = field.metadata.get("unit") if field.metadata else None
+        unit = _normalise_unit(field.metadata.get("unit") if field.metadata else None)
         if key in {"battery_operating_time", "operating_time"} and unit in {None, "seconds"}:
             unit = "s"
         if key == "battery_level" and unit is None:
@@ -442,6 +442,21 @@ def _deduplicate_metrics(metrics: list[AntMetric]) -> list[AntMetric]:
     for metric in metrics:
         deduplicated.setdefault(metric.key, metric)
     return list(deduplicated.values())
+
+
+def _normalise_unit(unit: str | None) -> str | None:
+    """Canonical spelling of equivalent units used by OpenANT (no scaling)."""
+    if not isinstance(unit, str):
+        return unit
+    return {
+        "w": "W",
+        "watt": "W",
+        "watts": "W",
+        "c": "°C",
+        "millibar": "mbar",
+        "millibars": "mbar",
+        "seconds": "s",
+    }.get(unit.strip().lower(), unit)
 
 
 def _ha_semantics(key: str, unit: str | None):
