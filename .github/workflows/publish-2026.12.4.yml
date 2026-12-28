@@ -1,0 +1,61 @@
+name: Publish HA ANT+ 2026.12.4 beta
+on:
+  push:
+    branches: [release-publish-2026.12.4]
+    paths: ['.github/workflows/publish-2026.12.4.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Chreece/HA-ANT-Plus
+      RELEASE_SHA: 24a3ba1690ef3972b488fdb8c7c9b5b331e4ae34
+      TAG: 2026.12.4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 24a3ba1690ef3972b488fdb8c7c9b5b331e4ae34
+          persist-credentials: false
+      - name: Verify the exact candidate and existing main validation runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(python -c 'import json; print(json.load(open("custom_components/antplus/manifest.json"))["version"])')" = "$TAG"
+          for run in 52345513398 52345513468 52345513347; do
+            test "$(gh run view "$run" --json headSha --jq .headSha)" = "$RELEASE_SHA"
+            test "$(gh run view "$run" --json headBranch --jq .headBranch)" = main
+            gh run watch "$run" --exit-status --interval 5
+          done
+      - name: Publish the verified beta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/antplus-release-notes.md <<'NOTES'
+          ## HA ANT+ 2026.12.4 (beta)
+
+          Hardens the local ANT+ scan/control lifecycle following the intermittent HR-update stall reported in #27:
+          - Wait for confirmed closure of the correct channel before switching or reopening; ignore stale and unrelated terminal events.
+          - Retain the unassigned control slot until node teardown so delayed RX dispatch remains safe. Send commands once without recursive retries or replay.
+          - Retire uncertain nodes and recover capture using bounded backoff, including positively detected dead OpenANT workers. Normal RF silence alone does not trigger a restart.
+          - Add an on-demand local_scan_status summary to antplus.dump_diagnostics (packet ages, channel phase, control outcomes and recovery) without raw packets or sensor identifiers.
+
+          Includes the compatibility fixes from 2026.12.3, which normalize OpenANT units and update Home Assistant registry handling. OpenANT remains at 1.3.4.
+
+          All 183 automated tests passed locally, including 11 new channel lifecycle tests. The original implementation failed the delayed-channel-close fixture; the revised implementation passes. This is a validated robustness fix, not confirmation of the root cause of the one-off HR stall on actual hardware.
+
+          Thanks very much to @NLJackBlack for the detailed reports and continued testing!
+          NOTES
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          test -z "$(git ls-remote --tags https://github.com/Chreece/HA-ANT-Plus.git "refs/tags/$TAG")"
+          gh release create "$TAG" --target "$RELEASE_SHA" --prerelease --latest=false --title "$TAG (beta)" --notes-file /tmp/antplus-release-notes.md
+          test "$(gh release view "$TAG" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')" = true
+          test "$(gh api "repos/Chreece/HA-ANT-Plus/git/ref/tags/$TAG" --jq .object.sha)" = "$RELEASE_SHA"
+          echo "Published verified prerelease: https://github.com/Chreece/HA-ANT-Plus/releases/tag/$TAG"
