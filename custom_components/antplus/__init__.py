@@ -80,7 +80,7 @@ async def async_unload_entry(
         return False
 
     receiver = hass.data[DOMAIN].pop(entry.entry_id)
-    receiver.adapter_manager.stop()
+    await receiver.adapter_manager.async_stop()
 
     if not hass.data[DOMAIN]:
         async_unregister_services(hass)

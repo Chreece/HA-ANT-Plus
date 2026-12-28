@@ -1,3 +1,10 @@
+## 2026.12.2 (beta)
+
+- Release the local ANT USB node after failed initialization, including a failed network-key handshake; protect partially opened USB handles and OpenANT constructor failures.
+- Prevent overlapping scanner ownership during capture toggles, reconnects and integration reloads. Preserve the first failure diagnostic, retry with bounded exponential backoff and stop retrying if resource release cannot be confirmed.
+- Add simulated USB exclusivity, retry, shutdown, stale-callback and partial-constructor regression tests. Thanks to @NLJackBlack for reporting the incident in #27.
+- Keep the 2026.12.1 Configure and optional FE-C capability-probing fixes; the separate upstream OpenANT channel-removal fix remains pending.
+
 ## 2026.8.11
 
 - Added one central, vendor-neutral ANT+ capability model for all implemented controls and semantic events.

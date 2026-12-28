@@ -31,7 +31,7 @@ from .const import (
     REMOTE_CONTROL_PROTOCOL,
     REMOTE_CONTROL_TIMEOUT,
 )
-from .usb_selected import create_selected_node
+from .usb_selected import USBResourceCleanupError, create_selected_node
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +49,8 @@ CAPTURE_STORAGE_KEY = f"{DOMAIN}.capture_states"
 LEGACY_ADAPTER_IDENTIFIER = (DOMAIN, "usb_adapter")
 
 LOCAL_SCAN_INTERVAL = timedelta(seconds=5)
+LOCAL_RETRY_INITIAL_SECONDS = 5.0
+LOCAL_RETRY_MAX_SECONDS = 300.0
 REMOTE_EXPIRE_INTERVAL = timedelta(seconds=15)
 REMOTE_EXPIRE_SECONDS = 45.0
 LOCAL_MISSING_GRACE_SECONDS = 15.0
@@ -156,6 +158,7 @@ class AdapterPresence:
     adapter: AntUsbAdapter
     local_present: bool = False
     local_missing_since: float | None = None
+    local_adapter: AntUsbAdapter | None = None
     remote_gateways: dict[str, float] | None = None
     remote_missing_since: dict[str, float] | None = None
     desired_capture: bool = False
@@ -278,17 +281,40 @@ class LocalAdapterScanner:
         self._enabled = False
         self._scan_channel = None
         self._control_lock = threading.RLock()
+        self._generation = 0
+        self._failures = 0
+        self._retry_at = 0.0
+        self._first_error: str | None = None
+        self._cleanup_failed = False
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def alive(self) -> bool:
+        thread = self._thread
+        return bool(thread and thread.is_alive())
 
     @property
     def running(self) -> bool:
-        thread = self._thread
-        return bool(self._enabled and thread and thread.is_alive())
+        return self.alive and self._enabled and self._scan_channel is not None
+
+    @property
+    def blocked_error(self) -> str | None:
+        if not self._cleanup_failed:
+            return None
+        reason = "USB cleanup failed; reconnect adapter before retrying"
+        return f"{self._first_error}; {reason}" if self._first_error else reason
 
     def start(self) -> None:
         with self._lock:
-            self._enabled = True
-            if self._thread and self._thread.is_alive():
+            # Do not revive a worker that is still shutting down or retry
+            # while its previous USB resources may still be owned.
+            if self.alive or self._cleanup_failed or time.monotonic() < self._retry_at:
                 return
+            self._enabled = True
+            self._generation += 1
             self._thread = threading.Thread(
                 target=self._run,
                 name=f"antplus-{self.adapter.serial or self.adapter.pid}",
@@ -298,17 +324,70 @@ class LocalAdapterScanner:
 
     def stop(self) -> None:
         with self._lock:
+            if not self._enabled:
+                return
             self._enabled = False
             node = self._node
-        if node is not None:
+            # During initialization, the worker owns cleanup in its finally
+            # block. Once scanning, stop must unblock Node.start() from
+            # another thread, without joining OpenANT on the HA event loop.
+            if node is not None and self._scan_channel is not None:
+                threading.Thread(
+                    target=self._close_node, args=(node,),
+                    name=f"antplus-stop-{self.adapter.serial or self.adapter.pid}",
+                    daemon=True,
+                ).start()
+
+    def reset_retry(self) -> None:
+        # Explicit user retry may bypass backoff, but never a failed cleanup
+        # or a worker that is still alive.
+        with self._lock:
+            if not self.alive and not self._cleanup_failed:
+                self._retry_at = 0.0
+
+    def join(self) -> None:
+        thread = self._thread
+        if thread:
+            thread.join()
+
+    def _close_node(self, node) -> None:
+        # Either stop() or _run's finally can arrive here first. The same
+        # lock also protects in-flight control operations from USB teardown.
+        with self._control_lock:
+            with self._lock:
+                if self._node is not node:
+                    return
+                self._scan_channel = None
             try:
                 node.stop()
             except Exception:
-                _LOGGER.debug(
-                    "Error stopping local ANT+ adapter %s",
-                    self.adapter.stable_key,
-                    exc_info=True,
-                )
+                # A failed close is not proof the USB claim was released.
+                # Fail closed rather than continually creating new owners.
+                self._cleanup_failed = True
+                _LOGGER.exception("Failed to release ANT USB adapter %s", self.adapter.stable_key)
+            finally:
+                with self._lock:
+                    self._node = None
+
+    def _report_failure(self, error: Exception) -> None:
+        self._failures += 1
+        delay = min(
+            LOCAL_RETRY_MAX_SECONDS,
+            LOCAL_RETRY_INITIAL_SECONDS * 2 ** min(self._failures - 1, 16),
+        )
+        self._retry_at = time.monotonic() + delay
+        if self._first_error is None:
+            self._first_error = str(error) or type(error).__name__
+            _LOGGER.exception(
+                "Capture failed on local ANT USB adapter %s; retry in %.0fs",
+                self.adapter.stable_key, delay,
+            )
+        else:
+            _LOGGER.warning(
+                "Capture retry failed on local ANT USB adapter %s: %s; retry in %.0fs",
+                self.adapter.stable_key, error, delay,
+            )
+        self.state_callback(False, self._first_error)
 
     def _on_data(self, data: Any) -> None:
         if not self._enabled or len(data) < 13:
@@ -362,6 +441,7 @@ class LocalAdapterScanner:
                     scan.open_rx_scan_mode()
 
     def _run(self) -> None:
+        node = None
         try:
             if self.adapter.bus is None or self.adapter.address is None:
                 raise RuntimeError(
@@ -373,11 +453,16 @@ class LocalAdapterScanner:
                 self.adapter.bus,
                 self.adapter.address,
             )
-            self._node = node
+            with self._lock:
+                self._node = node
+                if not self._enabled:
+                    return
             node.set_network_key(
                 ANTPLUS_NETWORK_NUMBER,
                 ANTPLUS_NETWORK_KEY,
             )
+            if not self._enabled:
+                return
 
             channel = node.new_channel(
                 Channel.Type.BIDIRECTIONAL_RECEIVE,
@@ -392,28 +477,31 @@ class LocalAdapterScanner:
             channel.enable_extended_messages(1)
             channel.set_rf_freq(ANTPLUS_RF_FREQUENCY)
             channel.open_rx_scan_mode()
-            self._scan_channel = channel
+            with self._lock:
+                if not self._enabled:
+                    return
+                self._scan_channel = channel
+                self._failures = 0
+                self._first_error = None
+                self._retry_at = 0.0
 
-            _LOGGER.info(
-                "Capture started on local ANT USB adapter %s",
-                self.adapter.stable_key,
-            )
+            _LOGGER.info("Capture started on local ANT USB adapter %s", self.adapter.stable_key)
             self.state_callback(True, None)
             node.start()
+            if self._enabled:
+                raise RuntimeError("ANT+ capture stopped unexpectedly")
         except Exception as err:
-            _LOGGER.exception(
-                "Capture failed on local ANT USB adapter %s",
-                self.adapter.stable_key,
-            )
-            self.state_callback(False, str(err))
+            if isinstance(err, USBResourceCleanupError):
+                self._cleanup_failed = True
+            if self._enabled:
+                self._report_failure(err)
         finally:
-            self._scan_channel = None
-            self._node = None
-            self.state_callback(False, None)
-            _LOGGER.info(
-                "Capture stopped on local ANT USB adapter %s",
-                self.adapter.stable_key,
-            )
+            with self._lock:
+                self._enabled = False
+            if node is not None:
+                self._close_node(node)
+            self.state_callback(False, self.blocked_error)
+            _LOGGER.info("Capture stopped on local ANT USB adapter %s", self.adapter.stable_key)
 
 
 class AntAdapterManager:
@@ -429,6 +517,8 @@ class AntAdapterManager:
         self._remote_gateway_control_protocol: dict[str, int] = {}
         self._remote_control_waiters: dict[str, asyncio.Future] = {}
         self._local_scanners: dict[str, LocalAdapterScanner] = {}
+        self._retiring_scanners: set[str] = set()
+        self._stopped = False
         self._unsubs: list[Callable[[], None]] = []
         self._capture_store = Store[dict[str, Any]](
             hass,
@@ -646,13 +736,23 @@ class AntAdapterManager:
         )
 
     def stop(self) -> None:
+        self._stopped = True
         for scanner in tuple(self._local_scanners.values()):
             scanner.stop()
-        self._local_scanners.clear()
 
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+
+    async def async_stop(self) -> None:
+        scanners = tuple(self._local_scanners.values())
+        self.stop()
+        # A reload cannot create a new manager while this one's USB worker
+        # is still initializing or tearing down.
+        for scanner in scanners:
+            await self.hass.async_add_executor_job(scanner.join)
+        self._local_scanners.clear()
+        self._retiring_scanners.clear()
 
     async def _async_local_tick(self, _now) -> None:
         await self.async_refresh_local()
@@ -718,43 +818,65 @@ class AntAdapterManager:
 
     def _sync_local_capture(self, stable_key: str) -> None:
         record = self._records.get(stable_key)
-        if record is None:
+        if record is None or self._stopped:
             return
 
         scanner = self._local_scanners.get(stable_key)
+        local = record.local_adapter or record.adapter
+        if scanner is not None and (
+            stable_key in self._retiring_scanners
+            or not record.local_present
+            or (scanner.adapter.bus, scanner.adapter.address) != (local.bus, local.address)
+        ):
+            self._retiring_scanners.add(stable_key)
+            scanner.stop()
+            if scanner.alive:
+                return
+            self._local_scanners.pop(stable_key, None)
+            self._retiring_scanners.discard(stable_key)
+            scanner = None
 
         if record.local_present and record.desired_capture:
             if scanner is None:
-                scanner = LocalAdapterScanner(
-                    record.adapter,
-                    self.receiver,
-                    lambda enabled, error, key=stable_key: (
-                        self.hass.loop.call_soon_threadsafe(
-                            self._set_local_capture_state,
-                            key,
-                            enabled,
-                            error,
-                        )
-                    ),
-                )
+                def report(enabled, error):
+                    self.hass.loop.call_soon_threadsafe(
+                        self._set_local_capture_state, stable_key, enabled, error,
+                        scanner, scanner.generation,
+                    )
+
+                scanner = LocalAdapterScanner(local, self.receiver, report)
                 self._local_scanners[stable_key] = scanner
-            scanner.start()
+            if scanner.blocked_error:
+                self._set_local_capture_state(stable_key, False, scanner.blocked_error)
+            else:
+                scanner.start()
             return
 
         if scanner is not None:
             scanner.stop()
-            self._local_scanners.pop(stable_key, None)
+        if scanner is None or not scanner.alive:
+            self._set_local_capture_state(stable_key, False, None)
 
     def _set_local_capture_state(
         self,
         stable_key: str,
         enabled: bool,
         error: str | None,
+        scanner: LocalAdapterScanner | None = None,
+        generation: int | None = None,
     ) -> None:
+        if self._stopped or (
+            scanner is not None
+            and (self._local_scanners.get(stable_key) is not scanner or scanner.generation != generation)
+        ):
+            return
         record = self._records.get(stable_key)
-        if record is None:
+        if record is None or (
+            enabled and (not record.desired_capture or (scanner is not None and not scanner.running))
+        ):
             return
         previous = record.local_capture_enabled
+        previous_error = record.capture_error
         had_pending = record.pending_capture is not None
 
         record.local_capture_enabled = bool(enabled)
@@ -766,7 +888,7 @@ class AntAdapterManager:
 
         self._confirm_capture_state(stable_key, bool(enabled))
 
-        if previous != bool(enabled) or error or had_pending:
+        if previous != bool(enabled) or previous_error != record.capture_error or had_pending:
             self._notify(stable_key)
 
     def update_remote_capture_state(
@@ -837,6 +959,10 @@ class AntAdapterManager:
         # Notify before dispatch so the switch moves immediately.
         self._notify(stable_key)
 
+        if requested:
+            scanner = self._local_scanners.get(stable_key)
+            if scanner is not None:
+                scanner.reset_retry()
         self._sync_local_capture(stable_key)
 
         for gateway_id in sorted(record.remote_gateways or {}):
@@ -975,6 +1101,8 @@ class AntAdapterManager:
         adapters = await self.hass.async_add_executor_job(
             scan_linux_ant_adapters
         )
+        if self._stopped:
+            return
         present_keys = {adapter.stable_key for adapter in adapters}
 
         now = time.monotonic()
@@ -983,6 +1111,7 @@ class AntAdapterManager:
             record = self._ensure_record(adapter)
             changed = not record.local_present
             record.local_present = True
+            record.local_adapter = adapter
             record.local_missing_since = None
             self._sync_local_capture(adapter.stable_key)
             if changed:
@@ -1000,6 +1129,7 @@ class AntAdapterManager:
                 continue
 
             record.local_present = False
+            record.local_adapter = None
             record.local_missing_since = None
             record.local_capture_enabled = False
             self._sync_local_capture(stable_key)
