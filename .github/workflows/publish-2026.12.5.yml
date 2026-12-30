@@ -1,0 +1,63 @@
+name: Publish HA ANT+ 2026.12.5 stable
+on:
+  push:
+    branches: [release-publish-2026.12.5]
+    paths: ['.github/workflows/publish-2026.12.5.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Chreece/HA-ANT-Plus
+      RELEASE_SHA: 32c671603525f800cc9f3bf3ec0bbfb62301c516
+      TAG: 2026.12.5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 32c671603525f800cc9f3bf3ec0bbfb62301c516
+          persist-credentials: false
+      - name: Verify the exact candidate and existing main validation runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(python -c 'import json; print(json.load(open("custom_components/antplus/manifest.json"))["version"])')" = "$TAG"
+          for run in 52798670255 52798670190 52798670198; do
+            test "$(gh run view "$run" --json headSha --jq .headSha)" = "$RELEASE_SHA"
+            test "$(gh run view "$run" --json headBranch --jq .headBranch)" = main
+            gh run watch "$run" --exit-status --interval 5
+          done
+      - name: Publish the verified stable release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/antplus-release-notes.md <<'NOTES'
+          ## 2026.12.5 (stable)
+
+          Promotes the fixes validated in December betas 2026.12.1–2026.12.4 without changing their runtime code.
+
+          - Fix the Home Assistant Configure dialog. Keep automatic FE-C capability probing enabled by default, allow explicit opt-out and manual requests for supported capability pages, and preserve passive reception.
+          - Release partially opened USB resources after initialization failures, prevent overlapping scanner ownership and retry with bounded backoff.
+          - Normalize OpenANT units without rescaling values; update Home Assistant device registry operations while preserving existing identities and names.
+          - Harden local scan/control handoffs and recover from uncertain channel state or positively detected dead workers without replaying commands. Add an on-demand scan-status summary to diagnostics.
+          - The beta passed 183 automated tests, HACS validation and Hassfest. [NLJackBlack reported a successful repeat Elite Suito-T / ROUVY ride](https://github.com/Chreece/HA-ANT-Plus/issues/27#issuecomment-8225976588), with working ANT+ heart-rate readings, no Capture restart and no new Home Assistant warnings. This does not establish the cause of the earlier intermittent HR stall or prove recovery from every hardware failure.
+          - OpenANT remains pinned to 1.3.4; the separate upstream channel-removal fix is not included.
+
+          Many thanks to [@NLJackBlack](https://github.com/NLJackBlack) for the Configure and FE-C contributions (#25, #26), detailed reports (#27, #28), and invaluable real-world testing!
+          NOTES
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+          test -z "$(git ls-remote --tags https://github.com/Chreece/HA-ANT-Plus.git "refs/tags/$TAG")"
+          test "$(gh api repos/Chreece/HA-ANT-Plus/git/ref/heads/main --jq .object.sha)" = "$RELEASE_SHA"
+          test "$(gh api repos/Chreece/HA-ANT-Plus/releases/latest --jq .tag_name)" = 2026.8.11
+          gh release create "$TAG" --target "$RELEASE_SHA" --latest --title "$TAG" --notes-file /tmp/antplus-release-notes.md
+          test "$(gh release view "$TAG" --json isPrerelease,isDraft --jq '(.isPrerelease | not) and (.isDraft | not)')" = true
+          test "$(gh api "repos/Chreece/HA-ANT-Plus/git/ref/tags/$TAG" --jq .object.sha)" = "$RELEASE_SHA"
+          test "$(gh api repos/Chreece/HA-ANT-Plus/releases/latest --jq .tag_name)" = "$TAG"
+          echo "Published verified stable: https://github.com/Chreece/HA-ANT-Plus/releases/tag/$TAG"
