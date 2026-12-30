@@ -1,3 +1,16 @@
+## 2026.12.5 (stable)
+
+Promotes the fixes validated in December betas 2026.12.1–2026.12.4 without changing their runtime code.
+
+- Fix the Home Assistant Configure dialog. Keep automatic FE-C capability probing enabled by default, allow explicit opt-out and manual requests for supported capability pages, and preserve passive reception.
+- Release partially opened USB resources after initialization failures, prevent overlapping scanner ownership and retry with bounded backoff.
+- Normalize OpenANT units without rescaling values; update Home Assistant device registry operations while preserving existing identities and names.
+- Harden local scan/control handoffs and recover from uncertain channel state or positively detected dead workers without replaying commands. Add an on-demand scan-status summary to diagnostics.
+- The beta passed 183 automated tests, HACS validation and Hassfest. [NLJackBlack reported a successful repeat Elite Suito-T / ROUVY ride](https://github.com/Chreece/HA-ANT-Plus/issues/27#issuecomment-8225976588), with working ANT+ heart-rate readings, no Capture restart and no new Home Assistant warnings. This does not establish the cause of the earlier intermittent HR stall or prove recovery from every hardware failure.
+- OpenANT remains pinned to 1.3.4; the separate upstream channel-removal fix is not included.
+
+Many thanks to [@NLJackBlack](https://github.com/NLJackBlack) for the Configure and FE-C contributions (#25, #26), detailed reports (#27, #28), and invaluable real-world testing!
+
 ## 2026.12.2 (beta)
 
 - Release the local ANT USB node after failed initialization, including a failed network-key handshake; protect partially opened USB handles and OpenANT constructor failures.
